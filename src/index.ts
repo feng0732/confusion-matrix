@@ -10,7 +10,7 @@ export class ConfusionMatrix<T extends Label> {
   private labels: T[];
   private matrix: number[][];
   constructor(matrix: number[][], labels: T[]) {
-    if (matrix.length !== matrix[0].length) {
+    if (matrix.length > 0 && matrix.length !== matrix[0].length) {
       throw new Error('Confusion matrix must be square');
     }
     if (labels.length !== matrix.length) {
@@ -69,6 +69,36 @@ export class ConfusionMatrix<T extends Label> {
     }
 
     return new ConfusionMatrix(matrix, labels);
+  }
+
+  /**
+   * Aggregate classification statistics received as shards (partial confusion
+   * matrices with their own, possibly differently ordered, label lists, or raw
+   * `actual`/`predicted` label pairs) into a single confusion matrix.
+   *
+   * Shards are merged by matching labels with the strict equality operator
+   * (`===`), so the result does not depend on shard size or reception order.
+   * This is a one-shot convenience wrapper around
+   * {@link ConfusionMatrixAccumulator}; use the accumulator directly when
+   * shards arrive continuously.
+   * @param shards - Iterable of shard results
+   * @param [options] - Same options as {@link ConfusionMatrixAccumulator}
+   * @return The consolidated confusion matrix
+   * @example
+   * const cm = ConfusionMatrix.fromShards([
+   *   { matrix: [[1, 0], [0, 1]], labels: ['cat', 'dog'] },
+   *   { matrix: [[1, 0], [0, 0]], labels: ['rabbit', 'cat'] },
+   * ]);
+   */
+  static fromShards<T extends Label>(
+    shards: Iterable<ShardInput<T>>,
+    options: ConfusionMatrixAccumulatorOptions<T> = {},
+  ): ConfusionMatrix<T> {
+    const accumulator = new ConfusionMatrixAccumulator<T>(options);
+    for (const shard of shards) {
+      accumulator.add(shard);
+    }
+    return accumulator.toConfusionMatrix();
   }
 
   /**
@@ -386,9 +416,429 @@ export class ConfusionMatrix<T extends Label> {
   }
 }
 
-type Label = boolean | number | string;
+export type Label = boolean | number | string;
 
 interface FromLabelsOptions<T extends Label> {
   labels?: T[];
   sort?: (...args: Label[]) => number;
+}
+
+/**
+ * A shard of classification statistics already reduced to a confusion matrix.
+ * Rows represent the actual labels and columns the predicted labels, aligned
+ * with {@link ConfusionMatrixShard.labels}. The label list only needs to
+ * contain the classes that occur in this shard and its order may differ from
+ * the other shards.
+ */
+export interface ConfusionMatrixShard<T extends Label = Label> {
+  matrix: number[][];
+  labels: T[];
+}
+
+/**
+ * A shard described by the raw predicted and actual label pairs.
+ */
+export interface ShardLabelPair<T extends Label = Label> {
+  actual: T[];
+  predicted: T[];
+}
+
+/**
+ * Any accepted shard input: a {@link ConfusionMatrix} instance, a plain
+ * `{ matrix, labels }` shard, another {@link ConfusionMatrixAccumulator}, or
+ * raw `{ actual, predicted }` label pairs.
+ */
+export type ShardInput<T extends Label = Label> =
+  | ConfusionMatrix<T>
+  | ConfusionMatrixShard<T>
+  | ConfusionMatrixAccumulator<T>
+  | ShardLabelPair<T>;
+
+/**
+ * Options for {@link ConfusionMatrixAccumulator}.
+ */
+export interface ConfusionMatrixAccumulatorOptions<T extends Label = Label> {
+  /**
+   * The complete list of classes. When provided the accumulator is fixed to
+   * these labels (in the given order, de-duplicated) and counts involving any
+   * other label are ignored, matching the behaviour of
+   * {@link ConfusionMatrix.fromLabels} with `options.labels`. When omitted,
+   * the class set is discovered dynamically from the received shards.
+   */
+  labels?: T[];
+  /**
+   * Optional comparator used to order the labels of the produced matrix, with
+   * the same semantics as the `sort` option of
+   * {@link ConfusionMatrix.fromLabels}.
+   */
+  sort?: (a: Label, b: Label) => number;
+}
+
+/**
+ * Continuously aggregates shard-wise confusion statistics.
+ *
+ * Each shard may only contain a subset of the classes and may list them in a
+ * different order. The accumulator keeps a single dense count matrix aligned
+ * to a canonical label registry: merging a shard only adds its cells after
+ * mapping its labels through the strict equality operator (`===`), the same
+ * comparison rule used by {@link ConfusionMatrix.fromLabels}.
+ *
+ * Because only the `K x K` count matrix and the `K` labels are retained
+ * (where `K` is the number of distinct classes), memory usage stays bounded by
+ * the class set and does not grow with the number of processed shards or the
+ * number of historical samples. The merged counts are independent of shard
+ * sizes and reception order.
+ *
+ * @example
+ * const accumulator = new ConfusionMatrixAccumulator();
+ * accumulator.addShard({ matrix: [[1, 0], [0, 1]], labels: ['cat', 'dog'] });
+ * accumulator.addLabels(['dog', 'cat'], ['cat', 'cat']);
+ * const cm = accumulator.toConfusionMatrix();
+ */
+export class ConfusionMatrixAccumulator<T extends Label = Label> {
+  private readonly fixedLabels: boolean;
+  private readonly sortComparator?: (a: Label, b: Label) => number;
+  private labels: T[];
+  private matrix: number[][];
+
+  constructor(options: ConfusionMatrixAccumulatorOptions<T> | T[] = {}) {
+    // Convenience shorthand: `new ConfusionMatrixAccumulator(['a', 'b'])`
+    // is equivalent to `new ConfusionMatrixAccumulator({ labels: [...] })`.
+    const resolvedOptions: ConfusionMatrixAccumulatorOptions<T> = Array.isArray(
+      options,
+    )
+      ? { labels: options }
+      : options;
+    this.sortComparator = resolvedOptions.sort;
+    if (resolvedOptions.labels !== undefined) {
+      // Mirror ConfusionMatrix.fromLabels: de-duplicate while preserving order.
+      this.labels = Array.from(new Set(resolvedOptions.labels));
+      this.fixedLabels = true;
+      this.matrix = createZeroMatrix(this.labels.length);
+    } else {
+      this.labels = [];
+      this.matrix = [];
+      this.fixedLabels = false;
+    }
+  }
+
+  /**
+   * Add a shard given as an aligned confusion matrix and its local labels.
+   * Accepts a plain `{ matrix, labels }` object or a {@link ConfusionMatrix}
+   * instance. Labels are matched with strict equality, so the shard's own
+   * label order and its subset of classes do not matter.
+   * @param shard - The shard statistics to merge
+   * @return This accumulator, for chaining
+   */
+  addShard(
+    shard: ConfusionMatrix<T> | ConfusionMatrixShard<T>,
+  ): ConfusionMatrixAccumulator<T> {
+    const { matrix, labels } = readMatrixShard(shard);
+    if (!Array.isArray(matrix) || !Array.isArray(labels)) {
+      throw new Error('A shard must provide a matrix and a labels array');
+    }
+    if (matrix.length !== labels.length) {
+      throw new Error(
+        'Confusion matrix and labels should have the same length',
+      );
+    }
+    for (const row of matrix) {
+      if (!Array.isArray(row) || row.length !== labels.length) {
+        throw new Error('Shard confusion matrix must be square');
+      }
+    }
+
+    // Resolve every axis label first so that even all-zero rows/columns of a
+    // shard contribute their declared classes to the global registry.
+    const actualIndices = labels.map((label) => this.resolveLabel(label));
+    const predictedIndices = labels.map((label) => this.resolveLabel(label));
+
+    for (let i = 0; i < matrix.length; i++) {
+      const actualIndex = actualIndices[i];
+      if (actualIndex === -1) {
+        continue;
+      }
+      const row = matrix[i];
+      for (let j = 0; j < row.length; j++) {
+        const value = row[j];
+        if (value === 0) {
+          continue;
+        }
+        const predictedIndex = predictedIndices[j];
+        if (predictedIndex === -1) {
+          continue;
+        }
+        this.matrix[actualIndex][predictedIndex] += value;
+      }
+    }
+    return this;
+  }
+
+  /**
+   * Add a shard of raw actual and predicted label pairs. The pairs are first
+   * reduced with the existing {@link ConfusionMatrix.fromLabels} logic and
+   * then merged, so per-shard counting follows the same rules as whole-batch
+   * statistics.
+   * @param actual - Actual (true) labels of the shard, rows of the matrix
+   * @param predicted - Predicted labels of the shard, columns of the matrix
+   * @return This accumulator, for chaining
+   */
+  addLabels(actual: T[], predicted: T[]): ConfusionMatrixAccumulator<T> {
+    return this.addShard(ConfusionMatrix.fromLabels(actual, predicted));
+  }
+
+  /**
+   * Alias of {@link ConfusionMatrixAccumulator.addLabels} for the common
+   * "one batch of labels" call style.
+   * @param actual - Actual (true) labels of the batch
+   * @param predicted - Predicted labels of the batch
+   * @return This accumulator, for chaining
+   */
+  addBatch(actual: T[], predicted: T[]): ConfusionMatrixAccumulator<T> {
+    return this.addLabels(actual, predicted);
+  }
+
+  /**
+   * Add any supported shard: a matrix shard, a {@link ConfusionMatrix},
+   * another accumulator, or raw `{ actual, predicted }` label pairs.
+   *
+   * Also accepts the two label arrays directly: `add(actual, predicted)` is
+   * shorthand for {@link ConfusionMatrixAccumulator.addLabels}.
+   * @param shardOrActual - The shard result, or the actual labels
+   * @param [predicted] - The predicted labels when called with two arrays
+   * @return This accumulator, for chaining
+   */
+  add(shard: ShardInput<T>): ConfusionMatrixAccumulator<T>;
+  add(actual: T[], predicted: T[]): ConfusionMatrixAccumulator<T>;
+  add(
+    shardOrActual: ShardInput<T> | T[],
+    predicted?: T[],
+  ): ConfusionMatrixAccumulator<T> {
+    if (Array.isArray(shardOrActual) && predicted !== undefined) {
+      return this.addLabels(shardOrActual, predicted);
+    }
+    const shard = shardOrActual as ShardInput<T>;
+    if (shard instanceof ConfusionMatrixAccumulator) {
+      return this.addShard({
+        matrix: shard.getMatrix(),
+        labels: shard.getLabels(),
+      });
+    }
+    if (isLabelPairShard(shard)) {
+      return this.addLabels(shard.actual, shard.predicted);
+    }
+    return this.addShard(shard);
+  }
+
+  /**
+   * Alias of {@link ConfusionMatrixAccumulator.add}.
+   * @param shard - The shard result to ingest
+   * @return This accumulator, for chaining
+   */
+  update(shard: ShardInput<T>): ConfusionMatrixAccumulator<T> {
+    return this.add(shard);
+  }
+
+  /**
+   * Merge another matrix shard or accumulator into this one. Alias of
+   * {@link ConfusionMatrixAccumulator.addShard} for matrix inputs and of
+   * {@link ConfusionMatrixAccumulator.add} for accumulator inputs.
+   * @param shard - The shard or accumulator to merge
+   * @return This accumulator, for chaining
+   */
+  merge(
+    shard:
+      | ConfusionMatrix<T>
+      | ConfusionMatrixShard<T>
+      | ConfusionMatrixAccumulator<T>,
+  ): ConfusionMatrixAccumulator<T> {
+    return this.add(shard);
+  }
+
+  /**
+   * Stream-style alias for {@link ConfusionMatrixAccumulator.add}.
+   * @param shard - The shard result to receive
+   * @return This accumulator, for chaining
+   */
+  push(shard: ShardInput<T>): ConfusionMatrixAccumulator<T> {
+    return this.add(shard);
+  }
+
+  /**
+   * Build a fresh {@link ConfusionMatrix} from the accumulated counts. The
+   * returned matrix is an independent snapshot: further additions to the
+   * accumulator do not affect it. All existing metrics are available on the
+   * returned instance and match those of a matrix built from the whole batch.
+   */
+  toConfusionMatrix(): ConfusionMatrix<T> {
+    return new ConfusionMatrix<T>(this.getMatrix(), this.getLabels());
+  }
+
+  /**
+   * Alias of {@link ConfusionMatrixAccumulator.toConfusionMatrix}.
+   */
+  getConfusionMatrix(): ConfusionMatrix<T> {
+    return this.toConfusionMatrix();
+  }
+
+  /**
+   * Alias of {@link ConfusionMatrixAccumulator.toConfusionMatrix}.
+   */
+  build(): ConfusionMatrix<T> {
+    return this.toConfusionMatrix();
+  }
+
+  /**
+   * Get the canonical label order used by the produced matrix (a copy).
+   * With a `sort` option this is the sorted order; with fixed `labels` it is
+   * the provided order; otherwise it is the order in which classes were first
+   * encountered. Label identity always uses strict equality.
+   */
+  getLabels(): T[] {
+    return [...this.canonicalLabels()];
+  }
+
+  /**
+   * Get the accumulated confusion matrix aligned with {@link
+   * ConfusionMatrixAccumulator.getLabels} (a fresh copy). Rows are actual
+   * labels and columns predicted labels.
+   */
+  getMatrix(): number[][] {
+    const labels = this.canonicalLabels();
+    const order = labels.map((label) => this.labels.indexOf(label));
+    return order.map((actualIndex) =>
+      order.map((predictedIndex) => this.matrix[actualIndex][predictedIndex]),
+    );
+  }
+
+  /**
+   * Get the total number of accumulated samples (sum of all cells).
+   */
+  getTotalCount(): number {
+    let total = 0;
+    for (const row of this.matrix) {
+      for (const value of row) {
+        total += value;
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Get the number of distinct classes currently tracked.
+   */
+  getClassCount(): number {
+    return this.labels.length;
+  }
+
+  /**
+   * Get the accumulated count for the given actual and predicted labels.
+   * @param actual - The true label (row)
+   * @param predicted - The predicted label (column)
+   * @throws if either label is not tracked
+   */
+  getCount(actual: T, predicted: T): number {
+    const actualIndex = this.labels.indexOf(actual);
+    const predictedIndex = this.labels.indexOf(predicted);
+    if (actualIndex === -1 || predictedIndex === -1) {
+      throw new Error('The label does not exist');
+    }
+    return this.matrix[actualIndex][predictedIndex];
+  }
+
+  /**
+   * Resolve a label to its internal index, registering it when the accumulator
+   * is dynamic. Returns `-1` when the label is outside a fixed label set.
+   * Lookup uses `indexOf`, i.e. the strict equality operator `===`, exactly
+   * like {@link ConfusionMatrix.fromLabels}.
+   */
+  private resolveLabel(label: T): number {
+    const index = this.labels.indexOf(label);
+    if (index !== -1) {
+      return index;
+    }
+    if (this.fixedLabels) {
+      return -1;
+    }
+    const newIndex = this.labels.length;
+    this.labels.push(label);
+    this.matrix.push(new Array<number>(newIndex + 1).fill(0));
+    for (let row = 0; row < newIndex; row++) {
+      this.matrix[row].push(0);
+    }
+    return newIndex;
+  }
+
+  private canonicalLabels(): T[] {
+    const comparator = this.sortComparator;
+    if (comparator) {
+      return [...this.labels].sort((a, b) => comparator(a, b));
+    }
+    return [...this.labels];
+  }
+}
+
+/**
+ * Order-independent aggregation of a collection of shards into one
+ * confusion matrix. See {@link ConfusionMatrix.fromShards} for the static
+ * entry point and {@link ConfusionMatrixAccumulator} for continuous feeding.
+ * @param shards - Iterable of shard results
+ * @param [options] - Accumulator options (`labels` and/or `sort`)
+ */
+export function aggregateShards<T extends Label>(
+  shards: Iterable<ShardInput<T>>,
+  options: ConfusionMatrixAccumulatorOptions<T> = {},
+): ConfusionMatrix<T> {
+  return ConfusionMatrix.fromShards(shards, options);
+}
+
+/**
+ * Merge a collection of confusion matrices (each with its own local label
+ * list and ordering) into a single confusion matrix.
+ * @param matrices - Iterable of matrix shards or ConfusionMatrix instances
+ * @param [options] - Accumulator options (`labels` and/or `sort`)
+ */
+export function mergeConfusionMatrices<T extends Label>(
+  matrices: Iterable<ConfusionMatrix<T> | ConfusionMatrixShard<T>>,
+  options: ConfusionMatrixAccumulatorOptions<T> = {},
+): ConfusionMatrix<T> {
+  return ConfusionMatrix.fromShards(matrices, options);
+}
+
+/**
+ * Alias of {@link ConfusionMatrixAccumulator}.
+ */
+export const ConfusionMatrixAggregator = ConfusionMatrixAccumulator;
+
+/**
+ * Alias of {@link ConfusionMatrixAccumulator} emphasizing the streaming,
+ * continuously-fed use case.
+ */
+export const StreamingConfusionMatrix = ConfusionMatrixAccumulator;
+
+function createZeroMatrix(size: number): number[][] {
+  return Array.from({ length: size }, () => new Array<number>(size).fill(0));
+}
+
+function readMatrixShard<T extends Label>(
+  shard: ConfusionMatrix<T> | ConfusionMatrixShard<T>,
+): ConfusionMatrixShard<T> {
+  if (shard instanceof ConfusionMatrix) {
+    return { matrix: shard.getMatrix(), labels: shard.getLabels() };
+  }
+  return shard;
+}
+
+function isLabelPairShard<T extends Label>(
+  shard: ShardInput<T>,
+): shard is ShardLabelPair<T> {
+  return (
+    typeof shard === 'object' &&
+    shard !== null &&
+    !('getMatrix' in shard) &&
+    'actual' in shard &&
+    'predicted' in shard &&
+    Array.isArray(shard.actual) &&
+    Array.isArray(shard.predicted)
+  );
 }
